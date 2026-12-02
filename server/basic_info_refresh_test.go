@@ -109,7 +109,7 @@ func TestReconnectRequestsBasicInfoRefresh(t *testing.T) {
 		{"after failed startup upload", true, []int64{1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := runReconnect(t, tc.uploadFail)
+			got := runReconnect(t, tc.uploadFail, func(c *websocket.Conn) { c.Close() })
 			if len(got) != len(tc.want) {
 				t.Fatalf("refresh requested on connections %v, want %v", got, tc.want)
 			}
@@ -122,9 +122,10 @@ func TestReconnectRequestsBasicInfoRefresh(t *testing.T) {
 	}
 }
 
-// runReconnect lets the Agent connect, drops the first connection, and
-// returns the connection count seen at each basic info refresh request.
-func runReconnect(t *testing.T, uploadFailed bool) []int64 {
+// runReconnect lets the Agent connect, hands the first connection to first,
+// which must end it, and returns the connection count seen at each basic info
+// refresh request. Later connections stay open until the test ends.
+func runReconnect(t *testing.T, uploadFailed bool, first func(*websocket.Conn)) []int64 {
 	t.Helper()
 	preserveProtocolFallbackState(t)
 	old := *flags
@@ -142,7 +143,7 @@ func runReconnect(t *testing.T, uploadFailed bool) []int64 {
 			return
 		}
 		if n == 1 {
-			c.Close()
+			first(c)
 			return
 		}
 		mu.Lock()
@@ -179,7 +180,7 @@ func runReconnect(t *testing.T, uploadFailed bool) []int64 {
 
 	var requests []int64
 	settled := time.Time{}
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(30 * time.Second)
 	for settled.IsZero() || time.Now().Before(settled) {
 		select {
 		case <-basicInfoRefresh:

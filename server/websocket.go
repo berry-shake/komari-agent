@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -43,7 +45,7 @@ func EstablishWebSocketConnection() {
 	dataTicker := time.NewTicker(time.Duration(interval * float64(time.Second)))
 	defer dataTicker.Stop()
 
-	heartbeatTicker := time.NewTicker(30 * time.Second)
+	heartbeatTicker := time.NewTicker(heartbeatInterval)
 	defer heartbeatTicker.Stop()
 
 	nextProtocol := requestedProtocolVersion()
@@ -387,12 +389,42 @@ func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
 	return ws.NewSafeConn(conn), nil
 }
 
+var (
+	// heartbeatInterval is how often the Agent pings the panel.
+	heartbeatInterval = 30 * time.Second
+	// keepaliveTimeout bounds how long a connection may stay silent once the
+	// panel has answered a ping. Without it, a connection whose packets are
+	// silently dropped (for example after a router loses its NAT mapping) is
+	// only noticed when TCP gives up, about 15 minutes on Linux, and the
+	// panel treats the node as offline, including for DDNS, meanwhile.
+	keepaliveTimeout = 90 * time.Second
+)
+
+// watchKeepalive starts a read deadline at the first pong and extends it at
+// every later one. A panel or proxy that never answers pings keeps the
+// previous behaviour. The pong handler runs on the reading goroutine.
+func watchKeepalive(conn *websocket.Conn) {
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(keepaliveTimeout))
+	})
+}
+
 func handleWebSocketMessages(conn *ws.SafeConn, protocolVersion int, done chan<- struct{}) {
 	defer close(done)
+	raw := conn.GetConn()
+	// Closing here also fails a report write stuck on a dead connection, so the
+	// connection loop can reconnect. Close may run alongside a writer.
+	defer raw.Close()
+	watchKeepalive(raw)
 	for {
 		_, message_raw, err := conn.ReadMessage()
 		if err != nil {
-			log.Println("WebSocket read error:", err)
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				log.Printf("No reply from the panel for %s, reconnecting", keepaliveTimeout)
+			} else {
+				log.Println("WebSocket read error:", err)
+			}
 			return
 		}
 		var message struct {
