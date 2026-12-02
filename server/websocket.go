@@ -50,6 +50,16 @@ func EstablishWebSocketConnection() {
 	activeProtocol := 0
 	var readDone <-chan struct{}
 
+	// The caller uploaded basic info just before this. Every later connection
+	// replaces a lost one, so report the addresses again right away.
+	refreshOnConnect := preConnectUploadFailed.Load()
+	connected := func() {
+		if refreshOnConnect {
+			requestBasicInfoRefresh()
+		}
+		refreshOnConnect = true
+	}
+
 	for {
 		select {
 		case <-dataTicker.C:
@@ -71,6 +81,7 @@ func EstablishWebSocketConnection() {
 						done := make(chan struct{})
 						readDone = done
 						go handleWebSocketMessages(conn, activeProtocol, done)
+						connected()
 						break
 					} else if shouldFallbackToV1(connectProtocol, err) {
 						log.Printf("v2 WebSocket endpoint failed (%v), falling back to v1 until this connection is lost", err)
@@ -107,6 +118,7 @@ func EstablishWebSocketConnection() {
 					done := make(chan struct{})
 					readDone = done
 					go handleWebSocketMessages(conn, activeProtocol, done)
+					connected()
 				}
 			}
 

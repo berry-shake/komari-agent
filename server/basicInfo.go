@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/komari-monitor/komari-agent/dnsresolver"
@@ -20,17 +21,53 @@ import (
 
 var flags = pkg_flags.GlobalConfig
 
+// basicInfoRefresh asks the periodic uploader to report now. A dynamic public
+// IP usually changes together with a lost connection, so reconnects request an
+// upload instead of waiting for the next interval. Requests made while one is
+// pending are merged.
+var basicInfoRefresh = make(chan struct{}, 1)
+
+// preConnectUploadFailed records whether the upload made just before
+// connecting failed, in which case the first connection reports again.
+var preConnectUploadFailed atomic.Bool
+
+func requestBasicInfoRefresh() {
+	select {
+	case basicInfoRefresh <- struct{}{}:
+	default:
+	}
+}
+
 func DoUploadBasicInfoWorks() {
 	ticker := time.NewTicker(time.Duration(flags.InfoReportInterval) * time.Minute)
-	for range ticker.C {
-		err := uploadBasicInfo()
-		if err != nil {
+	defer ticker.Stop()
+	uploadBasicInfoWhen(ticker.C, basicInfoRefresh, uploadBasicInfo)
+}
+
+// uploadBasicInfoWhen uploads on every tick and refresh request, one at a
+// time, until refresh is closed.
+func uploadBasicInfoWhen(tick <-chan time.Time, refresh <-chan struct{}, upload func() error) {
+	for {
+		requested := false
+		select {
+		case <-tick:
+		case _, ok := <-refresh:
+			if !ok {
+				return
+			}
+			requested = true
+		}
+		if err := upload(); err != nil {
 			log.Println("Error uploading basic info:", err)
+		} else if requested {
+			log.Println("Basic info uploaded after reconnect")
 		}
 	}
 }
+
 func UpdateBasicInfo() {
 	err := uploadBasicInfo()
+	preConnectUploadFailed.Store(err != nil)
 	if err != nil {
 		log.Println("Error uploading basic info:", err)
 	} else {
